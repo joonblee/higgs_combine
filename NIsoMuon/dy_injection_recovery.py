@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fit DY-shifted background pseudo-data with the nominal Run-correlated model."""
+"""Compare DY shifts in the pseudo-data or prefit model using Run-correlated fits."""
 import argparse
 import csv
 import fcntl
@@ -154,7 +154,7 @@ def write_table(path, rows):
 
 
 
-def injected_card(model, card, factor):
+def validate_source(model, card):
     from limit_workflow import run_group
 
     validate_card(model, card)
@@ -165,6 +165,10 @@ def injected_card(model, card, factor):
                   if v['process'] == process]
         if len(groups) != len(expected) or set(groups) != expected:
             raise ValueError(f'{process} normalisations must be shared within each Run.')
+
+
+def injected_card(model, card, factor):
+    validate_source(model, card)
     if factor == 1:
         return card
     counts = [row['asimov'] + (factor - 1) * row['rates']['DY'] for row in model['rows']]
@@ -175,24 +179,63 @@ def injected_card(model, card, factor):
                   card, count=1, flags=re.MULTILINE)
 
 
+def prefit_shifted_card(model, card, factor):
+    """Scale the full DY contribution while retaining the nominal observation."""
+    from limit_workflow_sideband_fit import nominal_predictions
+
+    validate_source(model, card)
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError('The DY prefit factor must be positive and finite.')
+    if factor == 1:
+        return card
+
+    lines = card.splitlines(keepends=True)
+    tokens = [line.split() for line in lines]
+    process_names, = [fields[1:] for fields in tokens
+                      if fields[:1] == ['process'] and 'DY' in fields[1:]]
+    rate_line, = [i for i, fields in enumerate(tokens) if fields[:1] == ['rate']]
+    rates = tokens[rate_line][1:]
+    for i, process in enumerate(process_names):
+        if process == 'DY':
+            rates[i] = format(factor * float(rates[i]), '.17g')
+    lines[rate_line] = 'rate ' + ' '.join(rates) + '\n'
+    shifted = ''.join(lines)
+    predictions = nominal_predictions(shifted)
+    for row in model['rows']:
+        expected = row['asimov'] + (factor - 1) * row['rates']['DY']
+        if not math.isclose(predictions[row['channel']], expected,
+                            rel_tol=1e-10, abs_tol=1e-12):
+            raise ValueError(f'Unexpected prefit yield in {row["channel"]}.')
+    return shifted
+
+
 def collect(batch, manifest, kind):
     norms, limits = [], []
+    variation = manifest['config'].get('variation', 'injection')
+    factor_key = 'prefit_DY' if variation == 'prefit' else 'injected_DY'
     for case in manifest['cases']:
         directory = batch / case['directory']
-        labels = dict(mass=case['mass'], injected_DY=case['injection'])
+        factor = case['prefit_DY'] if variation == 'prefit' else case['injection']
+        labels = {'mass': case['mass'], factor_key: factor}
         if kind == 'collect_fits':
             fit = read_json(directory / 'fit_r0/fit_b/fit_summary.json')['fits']['fit_b']
             for name, info in fit['normalisations'].items():
-                norms.append(dict(**labels, run=info['run'], process=info['process'],
-                                  nuisance=name, scale=info['scale'], low=info['scale_low'],
-                                  high=info['scale_high'], status=fit['status'], covQual=fit['covQual']))
+                row = dict(**labels, run=info['run'], process=info['process'],
+                           nuisance=name, scale=info['scale'], low=info['scale_low'],
+                           high=info['scale_high'], status=fit['status'], covQual=fit['covQual'])
+                if variation == 'prefit':
+                    relative_prefit = factor if info['process'] == 'DY' else 1.
+                    row.update(scale_over_nominal=relative_prefit * row['scale'],
+                               low_over_nominal=relative_prefit * row['low'],
+                               high_over_nominal=relative_prefit * row['high'])
+                norms.append(row)
         else:
             values = read_json(directory / 'fit_r0/limits/expected_limits.json')['alpha']
             limits.append(dict(**labels, **{key: values[key] for key in LIMIT_KEYS}))
     if norms:
         write_table(batch / 'postfit_normalisations.csv', norms)
     if limits:
-        baseline = {r['mass']: r['exp0'] for r in limits if r['injected_DY'] == 1}
+        baseline = {r['mass']: r['exp0'] for r in limits if r[factor_key] == 1}
         for row in limits:
             row['median_over_nominal'] = row['exp0'] / baseline[row['mass']]
         write_table(batch / 'expected_limits.csv', limits)
@@ -219,11 +262,18 @@ def stage_batch(args):
         if digest(card) != model['card_sha256']:
             raise ValueError(f'Source datacard hash mismatch: {source}')
         for factor in INJECTIONS:
-            variant = injected_card(model, card, factor)
-            case = dict(mass=mass, injection=factor,
-                        directory=f'results/M{mass_label(mass)}/DY{factor:.1f}')
-            changed = dict(model, card_sha256=digest(variant), injected_DY=factor,
+            if args.variation == 'prefit':
+                variant = prefit_shifted_card(model, card, factor)
+                scenario = {'prefit_DY': factor}
+                name = f'DYPrefit{factor:.1f}'
+            else:
+                variant = injected_card(model, card, factor)
+                scenario = {'injection': factor}
+                name = f'DY{factor:.1f}'
+            case = dict(mass=mass, directory=f'results/M{mass_label(mass)}/{name}', **scenario)
+            changed = dict(model, card_sha256=digest(variant),
                            source_card_sha256=model['card_sha256'])
+            changed['prefit_DY' if args.variation == 'prefit' else 'injected_DY'] = factor
             prepared.append((case, changed, variant))
 
     snapshot = batch / 'source'
@@ -233,7 +283,7 @@ def stage_batch(args):
     for name in (script.name, *SOURCE_FILES):
         shutil.copy2(script.with_name(name), snapshot / name)
 
-    config = dict(target=args.target, r_max=args.r_max,
+    config = dict(target=args.target, r_max=args.r_max, variation=args.variation,
                   fit_strategy=args.fit_strategy, fit_max_calls=args.fit_max_calls,
                   robust_hesse=args.robust_hesse)
     jobs = []
@@ -322,6 +372,8 @@ def main(argv=None):
     submit.add_argument('--source', type=Path, required=True, help='Existing blind batch or results directory.')
     submit.add_argument('--target', choices=('Run2Run3', 'Run2', 'Run3'), default='Run2Run3')
     submit.add_argument('--masses', type=mass_list, default={12., 40., 70.})
+    submit.add_argument('--variation', choices=('injection', 'prefit'), default='injection',
+                        help='Shift the DY yield in the pseudo-data or in the prefit model.')
     submit.add_argument('--no-limits', action='store_true')
     submit.add_argument('--r-max', type=positive_float, default=100.)
     submit.add_argument('--fit-strategy', type=int, choices=(0, 1, 2), default=1)
