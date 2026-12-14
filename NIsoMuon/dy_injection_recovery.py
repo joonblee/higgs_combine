@@ -181,31 +181,33 @@ def injected_card(model, card, factor, qcd_factor=1.):
                   card, count=1, flags=re.MULTILINE)
 
 
-def prefit_shifted_card(model, card, factor, process='DY'):
-    """Scale one background contribution while retaining the nominal observation."""
+def prefit_shifted_card(model, card, factor, qcd_factor=1.):
+    """Scale DY and QCD while retaining the nominal observation."""
     from limit_workflow_sideband_fit import nominal_predictions
 
     validate_source(model, card)
-    if not math.isfinite(factor) or factor <= 0:
-        raise ValueError('The prefit factor must be positive and finite.')
-    if factor == 1:
+    factors = {'DY': factor, 'QCD': qcd_factor}
+    if any(not math.isfinite(value) or value <= 0 for value in factors.values()):
+        raise ValueError('The prefit factors must be positive and finite.')
+    if factor == qcd_factor == 1:
         return card
 
     lines = card.splitlines(keepends=True)
     tokens = [line.split() for line in lines]
     process_names, = [fields[1:] for fields in tokens
-                      if fields[:1] == ['process'] and process in fields[1:]]
+                      if fields[:1] == ['process'] and 'DY' in fields[1:]]
     rate_line, = [i for i, fields in enumerate(tokens) if fields[:1] == ['rate']]
     rates = tokens[rate_line][1:]
     # QCD uses a unit base rate multiplied by an absolute-yield rateParam.
     for i, name in enumerate(process_names):
-        if name == process:
-            rates[i] = format(factor * float(rates[i]), '.17g')
+        if name in factors and factors[name] != 1:
+            rates[i] = format(factors[name] * float(rates[i]), '.17g')
     lines[rate_line] = 'rate ' + ' '.join(rates) + '\n'
     shifted = ''.join(lines)
     predictions = nominal_predictions(shifted)
     for row in model['rows']:
-        expected = row['asimov'] + (factor - 1) * row['rates'][process]
+        expected = row['asimov'] + sum((value - 1) * row['rates'][process]
+                                       for process, value in factors.items())
         if not math.isclose(predictions[row['channel']], expected,
                             rel_tol=1e-10, abs_tol=1e-12):
             raise ValueError(f'Unexpected prefit yield in {row["channel"]}.')
@@ -217,10 +219,11 @@ def study_cases(model, card, variation):
         for dy, qcd in product(INJECTIONS, repeat=2):
             labels = dict(injected_DY=dy, injected_QCD=qcd, prefit_DY=1., prefit_QCD=1.)
             yield f'Injection_DY{dy:.1f}_QCD{qcd:.1f}', labels, injected_card(model, card, dy, qcd)
-        for process, factor in product(('DY', 'QCD'), (0.8, 1.2)):
-            labels = dict(injected_DY=1., injected_QCD=1., prefit_DY=1., prefit_QCD=1.)
-            labels[f'prefit_{process}'] = factor
-            yield f'Prefit_{process}{factor:.1f}', labels, prefit_shifted_card(model, card, factor, process)
+        for dy, qcd in product(INJECTIONS, repeat=2):
+            if dy == qcd == 1.:
+                continue  # Shared nominal case from the injection grid.
+            labels = dict(injected_DY=1., injected_QCD=1., prefit_DY=dy, prefit_QCD=qcd)
+            yield f'Prefit_DY{dy:.1f}_QCD{qcd:.1f}', labels, prefit_shifted_card(model, card, dy, qcd)
         return
 
     for factor in INJECTIONS:
