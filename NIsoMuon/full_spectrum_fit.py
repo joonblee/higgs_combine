@@ -797,7 +797,9 @@ def audit_dy_shape_workspace(model, fit_dir):
         theta = workspace.var(name) if workspace else None
         if not theta:
             raise ValueError('Compiled DY closure shape parameter is missing')
-        totals = {era:sum(r['rates']['DY'] for r in model['rows'] if r['era']==era) for era in model['eras']}
+        prefit_factor = model.get('prefit_DY', 1.)
+        totals = {era:prefit_factor * sum(r['rates']['DY'] for r in model['rows'] if r['era']==era)
+                  for era in model['eras']}
         audit = dict(nuisance=name, nominal_totals=totals, points=[])
         original = float(theta.getVal())
         for value in (-3., -1., -.5, 0., .5, 1., 3.):
