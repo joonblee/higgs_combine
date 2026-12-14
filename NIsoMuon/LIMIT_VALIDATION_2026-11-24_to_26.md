@@ -68,9 +68,9 @@ Matteo의 질문은 b-tagging selection에 따른 heavy-flavour composition 차�
 ```bash
 source_batch=full_spectrum_outputs/condor/AN_runCorr_20261125_051941/representative
 batch=full_spectrum_outputs/condor/dy_injection_recovery
-python3 dy_injection_recovery.py submit \
+python3 bkg_norm_study.py submit \
   --source "$source_batch" --batch "$batch" --masses 12,40,70 --no-limits
-python3 dy_injection_recovery.py status --batch "$batch"
+python3 bkg_norm_study.py status --batch "$batch"
 column -s, -t < "$batch/postfit_normalisations.csv"
 ```
 
